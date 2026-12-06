@@ -25,6 +25,8 @@ selections.json
 quality.json
 risk-cache.json
 verification.json
+catalog.json
+auth.txt
 diagnostic/
 update-backups/
 *.rollback

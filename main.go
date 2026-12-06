@@ -102,12 +102,7 @@ func main() {
 		log.Fatal(err)
 	}
 	mgr := NewManager(*maxSlots, *workDir)
-	log.Printf("正在拉取节点列表...")
-	if n, err := mgr.RefreshNodes(); err != nil {
-		log.Printf("拉取失败（可在 Web 界面重试）: %v", err)
-	} else {
-		log.Printf("已获取 %d 个节点", n)
-	}
+	mgr.restoreCatalog()
 
 	if n, err := mgr.restoreState(); err != nil {
 		log.Printf("恢复上次状态失败: %v", err)
@@ -122,13 +117,7 @@ func main() {
 	mgr.startVerificationWorker()
 	mgr.startProxycheckWorker()
 	mgr.telegram.start()
-	go func() {
-		for range time.Tick(30 * time.Minute) {
-			if _, err := mgr.RefreshNodes(); err != nil {
-				log.Printf("周期节点目录刷新失败，现有连接继续保留")
-			}
-		}
-	}()
+	go mgr.watchCatalog()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -313,7 +302,8 @@ func apiRefresh(m *Manager) http.HandlerFunc {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]int{"count": n})
+		state, at := m.catalogStatus()
+		writeJSON(w, http.StatusOK, map[string]any{"count": n, "catalog_state": state, "fetched": at})
 	}
 }
 

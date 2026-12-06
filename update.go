@@ -155,6 +155,9 @@ func applyUpdate() error {
 	if err != nil {
 		return err
 	}
+	if !versionLess(version, rel.TagName) {
+		return fmt.Errorf("当前版本已是最新，无需更新")
+	}
 
 	arch := assetArch()
 	assetName := fmt.Sprintf("fanout-linux-%s.tar.gz", arch)

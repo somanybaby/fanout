@@ -13,6 +13,7 @@ private_names = {
     "telegram.json", "password", "basepath", "xui-token", "state.json",
     "settings.json", "proxycheck-key", "proxycheck.json", "native-inbounds.json",
     "selections.json", "quality.json", "risk-cache.json", "verification.json",
+    "catalog.json", "auth.txt",
     "validation-private.json", "id_rsa", "id_ed25519",
 }
 private_dirs = {".fanout-custom-validation", "update-backups", "diagnostic"}

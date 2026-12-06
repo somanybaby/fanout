@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -36,19 +39,61 @@ func TestFanoutPriorityPreservesAPIBlocksAndDirectRules(t *testing.T) {
 	}
 }
 
-func TestCatalogKeepsAdditionalCountriesAndExpiresOldEntries(t *testing.T) {
+func TestCatalogSurvivesOutageAndRestartThenExpiresOldEntriesAfterRecovery(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Now()
+	path := filepath.Join(dir, "catalog.json")
+	lastGood := time.Now().Add(-8 * time.Hour).UTC()
 	jp := Node{HostName: "jp", CountryCode: "JP", Config: "remote 1.2.3.4 1194"}
 	de := Node{HostName: "de", CountryCode: "DE", Config: "remote 2.3.4.5 1194"}
-	mergeCatalog(dir, []Node{jp}, now)
-	merged := mergeCatalog(dir, []Node{de}, now.Add(time.Hour))
-	if len(merged) != 2 {
-		t.Fatal("refresh discarded another country")
+	if err := atomicPrivateJSON(path, map[string]catalogEntry{
+		jp.HostName: {Node: jp, Config: jp.Config, Seen: lastGood},
+	}); err != nil {
+		t.Fatal(err)
 	}
-	merged = mergeCatalog(dir, nil, now.Add(8*time.Hour))
-	if len(merged) != 0 {
-		t.Fatal("expired nodes retained")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(4, dir)
+	m.restoreCatalog()
+	failure := errors.New("both primary sources down")
+	if count, err := m.refreshCatalog(false, func() ([]Node, []Node, error) {
+		return nil, nil, failure
+	}); count != 1 || err != nil {
+		t.Fatalf("outage did not retain candidates: count=%d, err=%v", count, err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(before) {
+		t.Fatal("failed refresh changed the last good catalog on disk")
+	}
+	if state, fetched := m.catalogStatus(); state != "cached" || !fetched.Equal(lastGood) {
+		t.Fatalf("failed refresh reported a new timestamp or wrong status: %s %v", state, fetched)
+	}
+	_, _ = m.refreshCatalog(false, func() ([]Node, []Node, error) {
+		t.Fatal("concurrent/repeated refresh refetched during the cooldown")
+		return nil, nil, failure
+	})
+	m = NewManager(4, dir)
+	m.restoreCatalog()
+	if nodes, at := m.Nodes(); len(nodes) != 1 || !at.Equal(lastGood) || nodes[0].Config != jp.Config {
+		t.Fatal("restart discarded or corrupted the cached catalog")
+	}
+	if count, err := m.refreshCatalog(false, func() ([]Node, []Node, error) {
+		return nil, []Node{de}, failure
+	}); count != 2 || err != nil {
+		t.Fatalf("partial refresh discarded the previous country: count=%d, err=%v", count, err)
+	}
+	if state, _ := m.catalogStatus(); state != "partial" {
+		t.Fatalf("partial refresh reported %s", state)
+	}
+	m.refreshAt = time.Now().Add(-catalogRetryRefresh - time.Minute)
+	if count, err := m.refreshCatalog(true, func() ([]Node, []Node, error) {
+		return []Node{de}, nil, nil
+	}); count != 1 || err != nil {
+		t.Fatalf("healthy refresh did not expire stale rows: count=%d, err=%v", count, err)
+	}
+	if state, fetched := m.catalogStatus(); state != "fresh" || !fetched.After(lastGood) {
+		t.Fatalf("recovery did not publish the new timestamp: %s %v", state, fetched)
 	}
 }
 

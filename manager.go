@@ -23,6 +23,10 @@ type Manager struct {
 	tunnels      map[int]*Tunnel
 	nodes        []Node
 	fetched      time.Time
+	catalogState string // guarded by mu
+	refreshMu    sync.Mutex
+	refreshAt    time.Time // guarded by refreshMu
+	refreshErr   error     // guarded by refreshMu
 	workDir      string
 	maxSlots     int
 	jobs         JobStore
@@ -42,31 +46,6 @@ func NewManager(maxSlots int, workDir string) *Manager {
 		selection:    newSelectionStore(workDir),
 		risk:         newRiskStore(workDir),
 	}
-}
-
-// RefreshNodes 重新拉取节点列表。
-func (m *Manager) RefreshNodes() (int, error) {
-	nodes, err := fetchNodes(60 * time.Second)
-	if err != nil {
-		log.Printf("官方节点源暂不可用，尝试补充源和近期目录")
-	}
-	for _, source := range getWebSettings().AdditionalSources {
-		extra, ferr := fetchAdditionalNodes(source)
-		if ferr != nil {
-			log.Printf("补充节点源暂不可用")
-			continue
-		}
-		nodes = append(nodes, extra...)
-	}
-	m.mu.Lock()
-	m.nodes = mergeCatalog(m.workDir, nodes, time.Now())
-	m.fetched = time.Now()
-	count := len(m.nodes)
-	m.mu.Unlock()
-	if count == 0 && err != nil {
-		return 0, err
-	}
-	return count, nil
 }
 
 func (m *Manager) Nodes() ([]Node, time.Time) {

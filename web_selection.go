@@ -16,7 +16,7 @@ const selectionHTML = `
 </div></div></div>
 <div class="modal" id="ip-choice"><div class="sheet"><div class="head"><h2>选用 IP</h2><span class="spacer"></span><button id="ip-choice-close">取消</button></div><div class="body"><div id="ip-choice-info" class="ip-info"></div>
  <label class="f"><span>选择模式</span><select id="ip-mode"><option value="preferred">首选 IP，失效后允许同国接替</option><option value="strict">严格锁定 IP，失效后暂停并重试</option><option value="auto">自动选择，同地区优先、同国备用</option></select></label>
- <label class="f" id="ip-expected-wrap"><span>预期的实际出口 IPv4</span><input id="ip-expected" placeholder="建议先试连，取得实际出口 IP"><small>首选节点的实际出口不匹配时会尝试同国备用；严格锁定时始终拒绝其他 IP。</small></label>
+ <label class="f" id="ip-expected-wrap"><span>预期的实际出口 IPv4</span><input id="ip-expected" placeholder="先试连获取实际出口 IP"><small>使用试连结果中的实际出口 IP。首选 IP 失效时允许同国接替，严格锁定时只接受指定 IP。</small></label>
  <label class="f" id="ip-new-rotation-wrap"><span>定时轮换</span><select id="ip-new-rotation"><option value="1440">每 24 小时轮换</option><option value="60">每 1 小时轮换</option><option value="360">每 6 小时轮换</option><option value="720">每 12 小时轮换</option><option value="2880">每 48 小时轮换</option><option value="0">关闭定时轮换</option></select></label>
  <label class="f" id="ip-template-wrap"><span>创建节点链接</span><select id="ip-template"></select><small>按模板复制新入站；原直连的端口和凭据保持。</small></label>
  <div class="ip-note">定时轮换可在出口下设置。严格锁定时轮换关闭；查无合格出口时保持阻断。</div><div id="ip-choice-error" class="errline" aria-live="polite"></div>
@@ -59,8 +59,17 @@ async function ipLoad(reset){
   const prev=$('#ip-country').value;const countries=[...new Map(ipRows.map(n=>[n.country,n.country_name||n.country])).entries()].filter(x=>x[0]).sort((a,b)=>a[0]==='JP'?-1:b[0]==='JP'?1:a[0].localeCompare(b[0]));
   $('#ip-country').innerHTML='<option value="">全部国家</option>'+countries.map(c=>'<option value="'+esc(c[0])+'">'+esc(c[1])+'</option>').join('');
   const target=view.exits.find(e=>e.slot===Number($('#ip-target').value));$('#ip-country').value=target?(target.selection?.country||target.identity?.country||target.region):reset?(countries.some(c=>c[0]==='JP')?'JP':''):prev;$('#ip-country').disabled=!!target;
-  $('#ip-status').textContent=ipRows.length+' 个候选 · 目录更新：'+ipTime(catalog.fetched);ipRender();
+  $('#ip-status').textContent=ipCatalogStatus(catalog);ipRender();
  }finally{ipRefreshing=false}
+}
+function ipCatalogStatus(catalog){
+ const count=(catalog.nodes||[]).length+' 个候选';
+ const time=ipTime(catalog.fetched);
+ if(catalog.catalog_state==='cached')return count+' · 当前显示缓存，系统会自动重试 · 上次成功获取：'+time;
+ if(catalog.catalog_state==='partial')return count+' · 部分来源已更新，其余显示缓存 · 最近获取：'+time;
+ if(catalog.catalog_state==='loading')return '正在获取候选目录…';
+ if(catalog.catalog_state==='unavailable')return '暂时无法获取候选目录，系统会自动重试';
+ return count+' · 目录更新：'+time;
 }
 function ipRender(){
  const kw=$('#ip-search').value.trim().toLowerCase(),country=$('#ip-country').value,filter=$('#ip-filter').value,order=$('#ip-sort').value;
@@ -73,7 +82,16 @@ function ipRender(){
 }
 ['ip-country','ip-filter','ip-sort'].forEach(id=>$('#'+id).onchange=ipRender);$('#ip-search').oninput=ipRender;
 $('#ip-target').onchange=()=>ipLoad(true).catch(e=>toast(e.message,true));
-$('#ip-reload').onclick=async()=>{try{await api('/api/refresh',{method:'POST'});await ipLoad(false)}catch(e){toast(e.message,true)}};
+$('#ip-reload').onclick=async e=>{
+ const button=e.currentTarget;
+ button.disabled=true;
+ try{
+  const result=await api('/api/refresh',{method:'POST'});
+  await ipLoad(false);
+  if(result.catalog_state==='cached')toast('上游暂不可用，已保留候选目录',true);
+ }catch(err){toast(err.message,true);await ipLoad(false).catch(()=>{});}
+ finally{button.disabled=false;}
+};
 $('#ip-risk').onchange=async e=>{const enabled=e.target.checked;try{await api('/api/ip/risk',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})});toast('风险筛选已'+(enabled?'开启':'关闭'))}catch(err){e.target.checked=!enabled;toast(err.message,true)}};
 $('#ip-pc-save').onclick=async e=>{const el=$('#ip-pc-key'),key=el.value.trim();if(!key){toast('请填写 Private API Key',true);return}e.target.disabled=true;try{await ipProxycheckSave({enabled:true,api_key:key});el.value='';toast('Key 已保存，将补查当前出口一次；之后只在 IP 变更后查询')}catch(err){toast(err.message,true)}finally{e.target.disabled=false}};
 $('#ip-pc-enabled').onchange=async e=>{const enabled=e.target.checked;e.target.disabled=true;try{await ipProxycheckSave({enabled})}catch(err){e.target.checked=!enabled;toast(err.message,true)}finally{e.target.disabled=false}};
@@ -86,11 +104,24 @@ $('#ip-verify-hourly').onchange=async e=>{const hourly=e.target.checked;e.target
 function ipChoiceMode(){const locked=$('#ip-mode').value==='strict';$('#ip-new-rotation').disabled=locked;if(locked)$('#ip-new-rotation').value='0';$('#ip-expected-wrap').hidden=$('#ip-mode').value==='auto';}
 $('#ip-mode').onchange=ipChoiceMode;
 async function ipChoose(n){
- ipPicked=n;$('#ip-choice-info').textContent=(n.identity.ip||n.ip||n.host)+' · '+n.country_name+' · '+(n.identity.region||'地区待核验');$('#ip-choice-error').textContent='';$('#ip-expected').value=n.identity.ip||n.ip||'';$('#ip-mode').value='preferred';ipChoiceMode();
+ const actualIP=n.identity.ip||'';
+ ipPicked=n;$('#ip-choice-info').textContent=n.country_name+' · '+(n.identity.region||'地区待核验')+' · '+(actualIP?'实际出口 '+actualIP:'实际出口待核验。先试连可获取 IP，或使用自动选择。');
+ $('#ip-choice-error').textContent='';$('#ip-expected').value=actualIP;$('#ip-mode').value=actualIP?'preferred':'auto';ipChoiceMode();
  const slot=Number($('#ip-target').value);$('#ip-template-wrap').hidden=slot>0;$('#ip-new-rotation-wrap').hidden=slot>0;if(slot===0)$('#ip-new-rotation').value=$('#ip-mode').value==='strict'?'0':'1440';
  const ibs=(view.direct||[]).concat(view.exits.flatMap(e=>e.inbounds||[]));$('#ip-template').innerHTML='<option value="0">只开出口，不创建节点链接</option>'+ibs.map(i=>'<option value="'+i.id+'">按 '+esc(i.remark||i.protocol)+' :'+i.port+' 复制节点链接</option>').join('');$('#ip-choice').classList.add('open');
 }
-$('#ip-apply').onclick=async e=>{if(!ipPicked)return;e.target.disabled=true;try{const r=await api('/api/ip/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot:Number($('#ip-target').value),host:ipPicked.host,mode:$('#ip-mode').value,ip:$('#ip-expected').value.trim(),template_id:Number($('#ip-template').value),rotate_minutes:Number($('#ip-new-rotation').value)})});$('#ip-choice').classList.remove('open');uiNavigate('overview');toast('正在按规则核验出口，结果见出口和切换记录');poll()}catch(err){$('#ip-choice-error').textContent=err.message}finally{e.target.disabled=false}};
+$('#ip-apply').onclick=async e=>{
+ if(!ipPicked)return;
+ const slot=Number($('#ip-target').value),mode=$('#ip-mode').value,ip=$('#ip-expected').value.trim(),error=$('#ip-choice-error');
+ error.textContent='';
+ if(mode!=='auto'&&!ip){error.textContent='请先试连取得实际出口 IP，或选择自动模式。';return;}
+ if(ipPicked.active_slot&&ipPicked.active_slot!==slot){error.textContent='这个候选已被出口 '+ipPicked.active_slot+' 使用，请选择其他候选。';return;}
+ e.target.disabled=true;
+ try{
+  await api('/api/ip/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slot,host:ipPicked.host,mode,ip,template_id:Number($('#ip-template').value),rotate_minutes:Number($('#ip-new-rotation').value)})});
+  $('#ip-choice').classList.remove('open');uiNavigate('overview');toast('已提交，正在核验候选。最终结果见切换记录。');poll();
+ }catch(err){error.textContent=err.message;}finally{e.target.disabled=false;}
+};
 async function ipMark(ip,mark){await api('/api/ip/marks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({ip},mark))});await ipLoad(false)}
 document.addEventListener('change',async e=>{if(!e.target.dataset.ipRotate)return;const el=e.target;el.disabled=true;try{await api('/api/ip/rotation?slot='+el.dataset.ipRotate+'&minutes='+el.value,{method:'POST'});toast('轮换间隔已保存');poll()}catch(err){toast(err.message,true)}finally{el.disabled=false}});
 document.addEventListener('click',async e=>{

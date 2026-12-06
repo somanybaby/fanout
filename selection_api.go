@@ -92,8 +92,8 @@ func apiCandidates(m *Manager) http.HandlerFunc {
 				rows = append(rows, row)
 			}
 		}
-		_, at := m.Nodes()
-		writeJSON(w, 200, map[string]any{"nodes": rows, "fetched": at, "measurement_scope": "server_to_exit_https", "notice": "公布 IP 是 VPN 连接地址；实际出口需连接后核验。历史测量不代表当前在线或手机延迟。"})
+		state, at := m.catalogStatus()
+		writeJSON(w, 200, map[string]any{"nodes": rows, "fetched": at, "catalog_state": state, "measurement_scope": "server_to_exit_https", "notice": "公布 IP 是 VPN 连接地址；实际出口需连接后核验。历史测量不代表当前在线或手机延迟。"})
 	}
 }
 func apiIPMarks(m *Manager) http.HandlerFunc {

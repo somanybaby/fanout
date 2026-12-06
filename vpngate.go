@@ -147,7 +147,22 @@ func parseNodeCSV(body string) ([]Node, error) {
 	r.FieldsPerRecord = -1
 	records, err := r.ReadAll()
 	if err != nil {
-		return nil, fmt.Errorf("解析节点 CSV 失败: %w", err)
+		// VPN Gate may put unescaped quotes in an operator message. Recover
+		// valid physical rows independently so even an unclosed quote cannot
+		// consume the remaining candidates. Keep normal CSV parsing above
+		// for supplemental feeds with valid multiline fields.
+		header, headerErr := csv.NewReader(strings.NewReader(kept[0])).Read()
+		if headerErr != nil {
+			return nil, fmt.Errorf("解析节点 CSV 表头失败: %w", headerErr)
+		}
+		records = [][]string{header}
+		for _, line := range kept[1:] {
+			row := csv.NewReader(strings.NewReader(line))
+			row.FieldsPerRecord = len(header)
+			if rec, rowErr := row.Read(); rowErr == nil {
+				records = append(records, rec)
+			}
+		}
 	}
 
 	header := records[0]

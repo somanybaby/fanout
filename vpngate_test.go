@@ -5,9 +5,23 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestParseNodeCSVSkipsMalformedOperatorMessages(t *testing.T) {
+	lines := strings.Split(sampleNodeCSV("before"), "\n")
+	bad := strings.Replace(lines[2], "before,", "invalid,", 1)
+	bad = strings.Replace(bad, ",op,,", ",op,unescaped \"quote,", 1)
+	unclosed := strings.Replace(bad, "unescaped \"quote", "\"unclosed", 1)
+	valid := strings.Replace(lines[2], "before,", "after,", 1)
+	input := strings.Join([]string{lines[0], lines[1], lines[2], bad, unclosed, valid, "*"}, "\r\n")
+	nodes, err := parseNodeCSV(input)
+	if err != nil || len(nodes) != 2 || nodes[0].HostName != "before" || nodes[1].HostName != "after" {
+		t.Fatalf("expected both valid rows, got %d: %v", len(nodes), err)
+	}
+}
 
 func sampleNodeCSV(host string) string {
 	cfg := base64.StdEncoding.EncodeToString([]byte("client\nremote 1.2.3.4 443\n"))

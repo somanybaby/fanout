@@ -43,6 +43,11 @@ type riskStore struct {
 }
 type riskWaitError struct{ Until time.Time }
 
+type candidateRiskError struct{ err error }
+
+func (e *candidateRiskError) Error() string { return e.err.Error() }
+func (e *candidateRiskError) Unwrap() error { return e.err }
+
 func (e *riskWaitError) Error() string { return "IPPure 查询限频中，保持阻断，稍后重试" }
 func riskFilterEnabled() bool          { return getWebSettings().RiskFilterEnabled }
 func newRiskStore(dir string) *riskStore {

@@ -1,6 +1,6 @@
 # Fanout 自有维护版本
 
-基于 [byJoey/fanout v1.3.1](https://github.com/byJoey/fanout/tree/v1.3.1) 二次修改，保留原许可证和提交历史。自有更新渠道：[somanybaby/fanout Releases](https://github.com/somanybaby/fanout/releases)。当前维护版本：v1.8.1。
+基于 [byJoey/fanout v1.3.1](https://github.com/byJoey/fanout/tree/v1.3.1) 二次修改，保留原许可证和提交历史。自有更新渠道：[somanybaby/fanout Releases](https://github.com/somanybaby/fanout/releases)。当前维护版本：v1.8.2。
 
 - **新版简洁界面**：通过侧栏或手机导航访问出口管理、IP 候选库、轮换与检测、Telegram 通知和设置。首页直接复制节点、检查连接或更换 IP；“更多”包含选 IP、轮换详情、SOCKS5 凭据与切换记录。停止与换 IP 有确认提示。所有国家和原有配置功能保留，手机端候选以卡片显示。页面加载异常有明确提示，不清空最后一次成功的数据；高级规则说明按需展开。空闲位置统计包含临时连接/核验的占用，新版后端才提供此字段；兼容旧后端时不估算空闲数。
 

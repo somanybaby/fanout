@@ -33,7 +33,18 @@ function ipProxycheckLabel(r){if(!r||r.score===null||r.score===undefined)return 
 function ipProxycheckRender(s){$('#ip-pc-enabled').checked=!!s.enabled;$('#ip-pc-key').placeholder=s.key_configured?'已保存，可填写新 Key 替换':'粘贴 Private API Key';$('#ip-pc-status').textContent=(s.key_configured?'Key 已保存（不回显）':'尚未配置 Key')+' · '+'仅换 IP 后查询 · 分数仅供参考'+' · 本实例近 24 小时：'+(s.used_24h||0)+' / '+(s.limit_24h||1000)+(s.last_error?' · '+s.last_error:'')+(s.blocked_until&&new Date(s.blocked_until)>new Date()?' · 暂停至 '+ipTime(s.blocked_until):'')}
 async function ipProxycheckSave(body){const s=await api('/api/ip/proxycheck',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});ipProxycheckRender(s);return s}
 function ipTelegramRender(s,force=false){if(force||!ipTelegramDirty){$('#ip-tg-enabled').checked=!!s.enabled;$('#ip-tg-chat').value=s.chat_id||'';}$('#ip-tg-token').placeholder=s.token_configured?'Token 已保存（不回显），留空保留':'Telegram Bot Token（仅保存到服务器私有文件）';$('#ip-tg-test').disabled=ipTelegramDirty||!s.token_configured||!s.chat_id;$('#ip-tg-status').textContent=(s.enabled?'通知已开启':'通知未开启')+' · '+(s.token_configured?'Token 已保存':'尚未配置 Token')+' · 待发送 '+(s.pending||0)+' · 最近成功：'+(s.last_sent_at&&!s.last_sent_at.startsWith('0001')?ipTime(s.last_sent_at):'尚未发送')+(s.last_error?' · '+s.last_error:'')+(ipTelegramDirty?' · 设置已修改，请点击保存':'')}
-function ipConnectionLabel(n){const v=n.verification||{};if(n.active_slot)return '出口 '+n.active_slot+' 使用中';if(n.blocked)return '已排除';if(v.status==='checking')return '正在核验连接';if(v.status==='pass')return v.checked_at&&Date.now()-new Date(v.checked_at)>3600000?'连接曾通过，待复查':'连接已核验';if(v.status==='failed')return '上次连接核验失败';if(v.status==='skipped')return '本轮已跳过';return n.identity.ip?'出口信息已核验':'待连接核验'}
+function ipConnectionLabel(n){
+ const v=n.verification||{}, q=n.quality||{}, now=Date.now();
+ if(n.active_slot)return '出口 '+n.active_slot+' 使用中';
+ if(n.blocked)return '已排除';
+ if(v.status==='checking')return '正在核验连接';
+ if(Date.parse(q.handshake_retry_at)>now)return 'VPN 握手冷却至 '+ipTime(q.handshake_retry_at);
+ if(v.status==='failed')return '上次连接核验失败';
+ if(Date.parse(q.last_https_pass)>now-3600000)return '近期 HTTPS 已通过';
+ if(v.status==='pass')return v.checked_at&&now-new Date(v.checked_at)>3600000?'连接曾通过，待复查':'连接已核验';
+ if(v.status==='skipped')return '本轮已跳过';
+ return n.identity.ip?'出口信息已核验':'待连接核验';
+}
 function ipVerificationRender(v){const s=v.state||{},running=!!s.current||(s.queue||[]).length>0;$('#ip-verify-hourly').checked=!!s.auto_hourly;$('#ip-verify-all').disabled=running;$('#ip-verify-cancel').disabled=!running;const labels={idle:'尚未开始',queued:'排队中',running:'核验中',waiting:'等待资源',finished:'本轮完成',cancelled:'本轮已停止',error:'任务暂停'};$('#ip-verify-status').textContent=(labels[s.status]||s.status||'尚未开始')+' · '+(s.completed||0)+' / '+(s.total||0)+' · 连接通过 '+(s.passed||0)+' · 失败 '+(s.failed||0)+' · 跳过 '+(s.skipped||0)+(s.current?' · 当前：'+s.current:'')+(s.auto_hourly?' · 下次调度：'+ipTime(s.next_run):'')+(s.message?' · '+s.message:'')}
 async function ipVerificationAction(body){const v=await api('/api/ip/verification',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});ipVerificationRender(v);return v}
 const ipOpenButton=document.createElement('button');ipOpenButton.id='ip-open-all';ipOpenButton.textContent='IP 列表';ipOpenButton.hidden=true;$('#newexit').before(ipOpenButton);

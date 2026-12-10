@@ -244,6 +244,10 @@ func (t *Tunnel) teardownNetns() {
 	runQuiet("iptables", "-w", "5", "-D", "FORWARD", "-d", cidr, "-j", "ACCEPT")
 }
 
+type vpnHandshakeError struct{ detail string }
+
+func (e *vpnHandshakeError) Error() string { return e.detail }
+
 // startOpenVPN 在 netns 内拉起 openvpn，并等待 tun0 拿到地址。
 func (t *Tunnel) startOpenVPN(dir string) error {
 	ns := t.nsName()
@@ -272,7 +276,11 @@ func (t *Tunnel) startOpenVPN(dir string) error {
 		return fmt.Errorf("启动 openvpn 失败: %w", err)
 	}
 	t.ovpn = cmd
-	go cmd.Wait() // 回收子进程，避免僵尸
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
 
 	// openvpn 建好 tun0 前 SOCKS5 无法正常出网，这里等它就绪
 	deadline := time.Now().Add(40 * time.Second)
@@ -285,12 +293,14 @@ func (t *Tunnel) startOpenVPN(dir string) error {
 				return nil
 			}
 		}
-		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
-			return fmt.Errorf("openvpn 提前退出，详见 %s", logPath)
+		select {
+		case <-exited:
+			return &vpnHandshakeError{detail: fmt.Sprintf("openvpn 提前退出，详见 %s", logPath)}
+		default:
 		}
 		time.Sleep(time.Second)
 	}
-	return fmt.Errorf("等待 tun0 就绪超时，详见 %s", logPath)
+	return &vpnHandshakeError{detail: fmt.Sprintf("等待 tun0 就绪超时，详见 %s", logPath)}
 }
 
 // serve 在母机上监听 SOCKS5 端口，出站连接则在 netns 内建立。

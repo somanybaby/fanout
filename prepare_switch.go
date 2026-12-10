@@ -21,13 +21,14 @@ func (m *Manager) prepareSwitch(t *Tunnel, chosen Node, policy SelectionPolicy, 
 		shadow := &Tunnel{Slot: t.Slot, Node: chosen, Policy: policy, skipHostOnce: oldHost}
 		candidates := m.policyCandidates(shadow)
 		var fallback *Node
+		waitingForRisk := false
 		for _, n := range candidates {
 			if !m.tunnelActive(t) {
 				return
 			}
 			if until := m.risk.queryWait(n.IP, m.quality.snapshot(n.HostName).Identity.IP); !until.IsZero() {
-				m.selection.addEvent(SelectionEvent{Slot: t.Slot, Kind: "prepare_wait", Reason: "IPPure 查询冷却中，保留当前出口，稍后重试", Country: policy.Country, OldIP: oldIP})
-				break
+				waitingForRisk = true
+				continue // A later candidate can still have a valid cached score.
 			}
 			p := policy
 			p.ProbeOnly = true
@@ -37,7 +38,7 @@ func (m *Manager) prepareSwitch(t *Tunnel, chosen Node, policy SelectionPolicy, 
 				m.selection.addEvent(SelectionEvent{Slot: t.Slot, Kind: "prepare_wait", Reason: "候选不可用或没有空闲位置，保留当前出口", Country: policy.Country, OldIP: oldIP})
 				break
 			}
-			deadline := time.Now().Add(55 * time.Second)
+			deadline := time.Now().Add(85 * time.Second)
 			for time.Now().Before(deadline) && probe.Status == "starting" && m.tunnelActive(t) {
 				time.Sleep(time.Second)
 			}
@@ -72,6 +73,10 @@ func (m *Manager) prepareSwitch(t *Tunnel, chosen Node, policy SelectionPolicy, 
 			t.skipHostOnce = oldHost
 			transferred = true
 			m.launchReconnect(t, oldHost, oldIP, reason+"：本轮无同地区合格节点，使用同国备用")
+			return
+		}
+		if waitingForRisk {
+			m.selection.addEvent(SelectionEvent{Slot: t.Slot, Kind: "prepare_wait", Reason: "IPPure 查询冷却中，保留当前出口，稍后重试", Country: policy.Country, OldIP: oldIP})
 			return
 		}
 		m.selection.addEvent(SelectionEvent{Slot: t.Slot, Kind: "prepare_failed", Reason: "本轮没有核验通过的候选，保留当前出口", Country: policy.Country, OldIP: oldIP})

@@ -130,6 +130,49 @@ func TestSelectionKnownSameRegionAheadOfOtherRegions(t *testing.T) {
 		t.Fatal("different prefectures matched")
 	}
 }
+
+func TestSelectionSkipsHandshakeCooldownButKeepsExplicitTrial(t *testing.T) {
+	m, tn := selectionFixture(t)
+	m.quality.identify("tokyo", ExitIdentity{Region: "Tokyo", RegionCode: "13"})
+	m.quality.identify("osaka", ExitIdentity{Region: "Osaka", RegionCode: "27"})
+	m.quality.recordHandshake("tokyo", true)
+	first := m.quality.snapshot("tokyo").HandshakeRetryAt
+	m.quality.recordHandshake("tokyo", true)
+	if !m.quality.snapshot("tokyo").HandshakeRetryAt.After(first) {
+		t.Fatal("repeated VPN failures did not extend cooldown")
+	}
+	m.quality = newQualityStore(m.workDir)
+	tn.skipHostOnce = tn.Node.HostName
+	candidates := m.policyCandidates(tn)
+	if len(candidates) != 1 || candidates[0].HostName != "osaka" {
+		t.Fatalf("cooldown prevented a viable same-country fallback: %+v", candidates)
+	}
+	got, err := m.pickSwapTarget(tn)
+	if err != nil || got.HostName != "osaka" {
+		t.Fatalf("automatic switch selected a cooling node: %s, %v", got.HostName, err)
+	}
+	trial := &Tunnel{Slot: 2, Node: m.nodes[1], Policy: SelectionPolicy{Country: "JP", Mode: "auto", ProbeOnly: true}}
+	if got := m.policyCandidates(trial); len(got) != 1 || got[0].HostName != "tokyo" {
+		t.Fatalf("explicit trial cannot retest a cooled node: %+v", got)
+	}
+	m.quality.recordHandshake("tokyo", false)
+	if m.quality.handshakeCooling("tokyo") {
+		t.Fatal("successful handshake did not clear cooldown")
+	}
+}
+
+func TestQualityRecentHTTPSBeatsStaleHistoricalSuccess(t *testing.T) {
+	now := time.Now()
+	q := newQualityStore("")
+	q.Nodes["old"] = NodeQuality{Successes: 100, LatencyMS: 60, LastSuccess: now.Add(-2 * time.Hour), LastHTTPSPass: now.Add(-2 * time.Hour)}
+	q.restoreVerifiedHTTPS(map[string]VerificationResult{
+		"recent": {Status: "pass", CheckedAt: now.Add(-time.Minute)},
+	})
+	got := q.rank([]Node{{HostName: "old", SpeedMbps: 1000}, {HostName: "recent", SpeedMbps: 70}})
+	if got[0].HostName != "recent" {
+		t.Fatal("stale historical success outranked recent HTTPS verification")
+	}
+}
 func TestSelectionPolicyOnlyEditPreservesClientAndDoesNotReconnect(t *testing.T) {
 	m, tn := selectionFixture(t)
 	before := tn.Cred

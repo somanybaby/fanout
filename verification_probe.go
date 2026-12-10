@@ -53,6 +53,9 @@ func (m *Manager) probeVerification(ctx context.Context, n Node) VerificationRes
 	if m.selection.blocked(n.IP) || m.selection.blocked(q.Identity.IP) || (residentialOnly() && !n.Residential) {
 		return VerificationResult{Status: "skipped", Detail: "已排除或不符合家宽筛选，跳过"}
 	}
+	if m.quality.handshakeCooling(n.HostName) {
+		return VerificationResult{Status: "skipped", Detail: "VPN 握手失败后冷却中，下一轮可复查"}
+	}
 	t, reason := m.reserveVerification(n)
 	if t == nil {
 		if reason == "active" {
@@ -92,7 +95,7 @@ func (m *Manager) checkVerificationTunnel(ctx context.Context, t *Tunnel) (strin
 	if err := t.installEgressGuard(); err != nil {
 		return "", 0, fmt.Errorf("临时出口保护创建失败")
 	}
-	if err := t.startOpenVPN(m.workDir); err != nil {
+	if err := m.connectCandidate(t); err != nil {
 		return "", 0, fmt.Errorf("VPN 连接失败或握手超时")
 	}
 	if ctx.Err() != nil {

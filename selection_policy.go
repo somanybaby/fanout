@@ -115,8 +115,11 @@ func (m *Manager) policyCandidates(t *Tunnel) []Node {
 	candidates := []Node{}
 	seen := map[string]bool{}
 	avoid := t.swapAvoid()
-	add := func(n Node) {
+	add := func(n Node, explicit bool) {
 		if n.HostName == "" || n.HostName == t.skipHostOnce || seen[n.HostName] || used[n.HostName] || m.nodeBlocked(n) {
+			return
+		}
+		if !explicit && m.quality.handshakeCooling(n.HostName) {
 			return
 		}
 		if region != "" && !strings.EqualFold(n.CountryCode, region) {
@@ -126,11 +129,11 @@ func (m *Manager) policyCandidates(t *Tunnel) []Node {
 		candidates = append(candidates, n)
 	}
 	if p.ProbeOnly {
-		add(first)
+		add(first, true)
 		return candidates
 	}
 	if t.restoreFirst != nil && p.Mode != "strict" {
-		add(*t.restoreFirst)
+		add(*t.restoreFirst, false)
 	}
 	if p.Mode == "strict" || p.Mode == "preferred" {
 		preferred := p.Preferred
@@ -143,7 +146,7 @@ func (m *Manager) policyCandidates(t *Tunnel) []Node {
 		if preferred.HostName == "" && first.HostName == p.Host {
 			preferred = first
 		}
-		add(preferred)
+		add(preferred, p.Mode == "strict")
 		if p.Mode == "strict" {
 			return candidates
 		}
@@ -151,7 +154,7 @@ func (m *Manager) policyCandidates(t *Tunnel) []Node {
 	firstInfo := m.quality.snapshot(first.HostName).Identity
 	anchored := p.Region != "" || p.RegionCode != ""
 	if !anchored {
-		add(first)
+		add(first, false)
 	}
 	pool := m.nodePoolLocked()
 	foundFirst := false
@@ -186,10 +189,10 @@ func (m *Manager) policyCandidates(t *Tunnel) []Node {
 		if region == "" || !strings.EqualFold(n.CountryCode, region) || (avoid[n.HostName] && n.HostName != first.HostName) {
 			continue
 		}
-		add(n)
+		add(n, false)
 	}
 	if anchored && (firstInfo.Region != "" || firstInfo.RegionCode != "") {
-		add(first)
+		add(first, false)
 	}
 	// Reserve a bounded fallback even when same/unknown-region candidates fill
 	// the primary budget. Admission still waits until the second region phase.
@@ -207,7 +210,7 @@ func (m *Manager) policyCandidates(t *Tunnel) []Node {
 				break
 			}
 			before := len(candidates)
-			add(n)
+			add(n, false)
 			if len(candidates) > before {
 				fallbackCount++
 			}

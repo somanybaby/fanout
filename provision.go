@@ -150,7 +150,7 @@ func (m *Manager) pickNodes(region string, count int, avoid map[string]bool) ([]
 		if len(out) >= count {
 			break
 		}
-		if used[n.HostName] || avoid[n.HostName] {
+		if used[n.HostName] || avoid[n.HostName] || m.quality.handshakeCooling(n.HostName) {
 			continue
 		}
 		if region != "" && !strings.EqualFold(n.CountryCode, region) {

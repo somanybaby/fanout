@@ -34,15 +34,18 @@ type Manager struct {
 }
 
 func NewManager(maxSlots int, workDir string) *Manager {
+	verification := newVerificationStore(workDir)
+	quality := newQualityStore(workDir)
+	quality.restoreVerifiedHTTPS(verification.data.Results)
 	return &Manager{
 		telegram:     newTelegramStore(workDir),
 		proxycheck:   newProxycheckStore(workDir),
-		verification: newVerificationStore(workDir),
+		verification: verification,
 		probes:       map[int]*Tunnel{},
 		tunnels:      map[int]*Tunnel{},
 		workDir:      workDir,
 		maxSlots:     maxSlots,
-		quality:      newQualityStore(workDir),
+		quality:      quality,
 		selection:    newSelectionStore(workDir),
 		risk:         newRiskStore(workDir),
 	}
@@ -260,13 +263,16 @@ func (m *Manager) tryRegionCandidates(t *Tunnel, notify bool) bool {
 			t.Err = err.Error()
 			var outside *otherRegionError
 			var waiting *riskWaitError
+			var scoreError *candidateRiskError
 			switch {
 			case errors.As(err, &outside):
 				deferred = append(deferred, node)
 			case errors.As(err, &waiting):
 				t.retryAfter = waiting.Until
 			default:
-				m.quality.record(node.HostName, false, 0)
+				if !errors.As(err, &scoreError) {
+					m.quality.record(node.HostName, false, 0)
+				}
 				m.selection.addEvent(SelectionEvent{Slot: t.Slot, Kind: "attempt_failed", Reason: err.Error(), Country: t.selectionPolicy().Country})
 			}
 			if t.ovpn != nil && t.ovpn.Process != nil {
@@ -307,7 +313,7 @@ func (m *Manager) tryNode(t *Tunnel) error {
 	if err := t.installEgressGuard(); err != nil {
 		return fmt.Errorf("出口保护失败: %w", err)
 	}
-	if err := t.startOpenVPN(m.workDir); err != nil {
+	if err := m.connectCandidate(t); err != nil {
 		return err
 	}
 	if t.cancelled.Load() {
@@ -330,8 +336,18 @@ func (m *Manager) tryNode(t *Tunnel) error {
 	if err := m.checkExitPolicy(t, ip, identity.Country); err != nil {
 		return err
 	}
+	// A score or IP echo alone does not prove that the new exit can serve
+	// ordinary traffic. A previously verified exact-IP restore is checked
+	// by the normal health loop, so a slow test site cannot block it here.
+	if ip != t.savedExitIP() {
+		web := probeWeb(probeTunnel)
+		if !web.OK {
+			return fmt.Errorf("候选出口 HTTPS 访问未通过")
+		}
+		m.quality.record(t.Node.HostName, true, web.LatencyMS)
+	}
 	if err := m.verifyRisk(t, probeTunnel, ip, identity.Country); err != nil {
-		return err
+		return &candidateRiskError{err: err}
 	}
 	if riskFilterEnabled() {
 		r := t.Risk
@@ -369,7 +385,6 @@ func (m *Manager) tryNode(t *Tunnel) error {
 	t.egressReady.Store(true)
 	t.healthGateClosed.Store(false)
 	m.quality.identify(t.Node.HostName, identity)
-	m.quality.record(t.Node.HostName, true, probe.LatencyMS)
 	return nil
 }
 

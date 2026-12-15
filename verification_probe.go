@@ -10,17 +10,26 @@ import (
 // cannot appear in subscriptions, be rebound to an inbound, persist as a client
 // exit or trigger a panel update. One spare slot stays available for recovery.
 func (m *Manager) reserveVerification(n Node) (*Tunnel, string) {
+	return m.reserveProbe(n, false)
+}
+
+func (m *Manager) reserveProbe(n Node, recovery bool) (*Tunnel, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	for _, probe := range m.probes {
+		if probe.Node.HostName == n.HostName {
+			return nil, "busy"
+		}
+	}
 	for _, t := range m.tunnels {
 		if t.Node.HostName == n.HostName {
 			return nil, "active"
 		}
-		if t.Status != "up" {
+		if !recovery && t.Status != "up" {
 			return nil, "recovery"
 		}
 	}
-	if m.maxSlots-len(m.tunnels)-len(m.probes) < 2 {
+	if !recovery && m.maxSlots-len(m.tunnels)-len(m.probes) < 2 {
 		return nil, "capacity"
 	}
 	slot, err := m.freeSlot()
@@ -32,6 +41,7 @@ func (m *Manager) reserveVerification(n Node) (*Tunnel, string) {
 		return nil, "credentials"
 	}
 	t := &Tunnel{Slot: slot, Node: n, Cred: cred, Policy: SelectionPolicy{Mode: "auto", Country: n.CountryCode, ProbeOnly: true}}
+	m.assignNetworkLocked(t)
 	m.probes[slot] = t
 	return t, ""
 }

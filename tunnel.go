@@ -51,10 +51,15 @@ type Tunnel struct {
 	Since               time.Time         `json:"since"`
 	Cred                SocksCred         `json:"cred"`
 
-	ns       string
-	listener net.Listener
-	ovpn     *exec.Cmd
-	mu       sync.Mutex
+	netSlot        atomic.Int32    // network namespace independent of client slot
+	staged         bool            // isolated preflight with no public listener
+	pending        *pendingBinding // guarded by opMu
+	awaitingHealth *pendingBinding // binding succeeded, waiting for a verified IP
+	health         healthStreak    // guarded by opMu
+	checking       atomic.Bool
+	listener       net.Listener
+	ovpn           *exec.Cmd
+	mu             sync.Mutex
 	// swapped 是这条出口换节点时用过的 hostname，按时间先后排。
 	// 手动换节点要避开它们：只排除"当前这个"的话，连点两次就会在
 	// 两个节点之间来回跳（A 换成 B，B 再换回 A）。
@@ -133,13 +138,19 @@ func (t *Tunnel) forgetSwaps() {
 
 // 名字里都带上实例标识，否则同机第二个 fanout 会把这条隧道拆掉（见 instance.go）。
 // 默认工作目录下 instTag 是空串、instBase 是 99，名字与老版本完全一致。
-func (t *Tunnel) nsName() string { return fmt.Sprintf("fo%s%d", instTag, t.Slot) }
-func (t *Tunnel) subnet() string { return fmt.Sprintf("10.%d.%d", instBase, t.Slot) }
+func (t *Tunnel) networkSlot() int {
+	if id := t.netSlot.Load(); id != 0 {
+		return int(id)
+	}
+	return t.Slot
+}
+func (t *Tunnel) nsName() string { return fmt.Sprintf("fo%s%d", instTag, t.networkSlot()) }
+func (t *Tunnel) subnet() string { return fmt.Sprintf("10.%d.%d", instBase, t.networkSlot()) }
 
 // vethNames 返回母机侧与 netns 侧的网卡名。
 // 网卡名上限 15 个字符，"fov" + 4 位标识 + 槽位最多 9 个，留足余量。
 func (t *Tunnel) vethNames() (string, string) {
-	return fmt.Sprintf("fov%s%d", instTag, t.Slot), fmt.Sprintf("fop%s%d", instTag, t.Slot)
+	return fmt.Sprintf("fov%s%d", instTag, t.networkSlot()), fmt.Sprintf("fop%s%d", instTag, t.networkSlot())
 }
 
 // run 执行一条网络配置命令。
@@ -331,12 +342,17 @@ func (t *Tunnel) serve() error {
 		t.Port = port
 	}
 	t.listener = ln
-	rawDial := dialerInNetns(t.nsName())
 	dial := func(network, addr string) (net.Conn, error) {
-		if !t.egressReady.Load() {
+		ns := t.nsName()
+		if !t.egressReady.Load() || t.cancelled.Load() {
 			return nil, fmt.Errorf("出口尚未完成核验")
 		}
-		return rawDial(network, addr)
+		c, err := dialerInNetns(ns)(network, addr)
+		if err == nil && (ns != t.nsName() || !t.egressReady.Load() || t.cancelled.Load()) {
+			c.Close()
+			return nil, fmt.Errorf("出口已切换")
+		}
+		return c, err
 	}
 
 	go func() {

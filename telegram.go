@@ -5,20 +5,24 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type telegramNotice struct {
+	InFlight bool      `json:"in_flight,omitempty"`
 	ID       string    `json:"id"`
 	Text     string    `json:"text"`
 	Attempts int       `json:"attempts"`
@@ -197,18 +201,29 @@ func (m *Manager) notifyIPChange(t *Tunnel, oldIP, reason string) {
 	s.signal()
 }
 
+var errTelegramUnconfirmed = errors.New("Telegram 请求已发出，送达状态未知，为避免重复不再补发")
+
 func sendTelegram(ctx context.Context, token, chatID, text string) (time.Duration, error) {
+	var wrote atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			wrote.Store(true)
+		}
+	}})
 	body, _ := json.Marshal(map[string]any{"chat_id": chatID, "text": text, "link_preview_options": map[string]bool{"is_disabled": true}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+token+"/sendMessage", bytes.NewReader(body))
 	if err != nil {
 		return 0, fmt.Errorf("Telegram 请求失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := mainHTTPClient(10 * time.Second)
+	client := mainHTTPClient(20 * time.Second)
 	defer client.CloseIdleConnections()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
+		if wrote.Load() {
+			return 0, errTelegramUnconfirmed
+		}
 		return 0, fmt.Errorf("Telegram 网络请求失败")
 	} // Never return URL errors containing the token.
 	defer resp.Body.Close()
@@ -219,7 +234,10 @@ func sendTelegram(ctx context.Context, token, chatID, text string) (time.Duratio
 		} `json:"parameters"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return 0, fmt.Errorf("Telegram 响应无效")
+		if resp.StatusCode == 429 {
+			return time.Minute, fmt.Errorf("Telegram 发送限频")
+		}
+		return 0, errTelegramUnconfirmed
 	}
 	if resp.StatusCode == 429 && result.Parameters.RetryAfter > 0 {
 		seconds := result.Parameters.RetryAfter
@@ -244,12 +262,25 @@ func (s *telegramStore) deliverOnce(ctx context.Context) {
 		return
 	}
 	n := s.data.Pending[0]
+	// sendMessage has no idempotency key. After an interrupted write avoid
+	// replaying an event that Telegram may already have accepted.
+	if n.InFlight {
+		s.data.Pending = s.data.Pending[1:]
+		s.data.LastError = errTelegramUnconfirmed.Error()
+		_ = s.saveLocked()
+		s.mu.Unlock()
+		return
+	}
+	s.data.Pending[0].InFlight = true
+	if s.saveLocked() != nil {
+		s.data.Pending[0].InFlight = false
+		s.data.LastError = "无法保存 Telegram 发送状态"
+		s.mu.Unlock()
+		return
+	}
 	token, chat, send := s.data.Token, s.data.ChatID, s.send
 	s.mu.Unlock()
 	wait, err := send(ctx, token, chat, n.Text)
-	if ctx.Err() != nil {
-		return
-	} // Shutdown keeps the pending attempt for restart.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.data.Pending) == 0 || s.data.Pending[0].ID != n.ID || s.data.Token != token || s.data.ChatID != chat {
@@ -259,6 +290,9 @@ func (s *telegramStore) deliverOnce(ctx context.Context) {
 		s.data.Pending = s.data.Pending[1:]
 		s.data.LastSentAt = time.Now().UTC()
 		s.data.LastError = ""
+	} else if errors.Is(err, errTelegramUnconfirmed) {
+		s.data.Pending = s.data.Pending[1:]
+		s.data.LastError = errTelegramUnconfirmed.Error()
 	} else {
 		s.data.LastError = "Telegram 通知发送失败，请检查网络、Token、Chat ID 或先向机器人发送 /start"
 		n.Attempts++

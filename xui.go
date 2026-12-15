@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -235,11 +237,28 @@ func saveToken(workDir, token string) {
 // 没有中间人风险，所以跳过证书校验。
 func localClient() *http.Client {
 	return &http.Client{
-		Timeout: 20 * time.Second,
+		Timeout:       20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
+			DialContext:     dialLocalPanel,
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //#nosec G402 -- 仅用于 127.0.0.1
 		},
 	}
+}
+
+// Keep the panel hostname for HTTP Host/SNI. Open the socket on host loopback.
+func dialLocalPanel(ctx context.Context, _, addr string) (net.Conn, error) {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	var c net.Conn
+	err = inMainNetns(func() error {
+		var e error
+		c, e = (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort("127.0.0.1", port))
+		return e
+	})
+	return c, err
 }
 
 // post 调用面板 API。v3.5.0 里 Bearer token 只对 /panel/api/ 前缀生效。

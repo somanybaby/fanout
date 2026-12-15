@@ -70,7 +70,7 @@ func (m *Manager) Tunnels() []*Tunnel {
 	return out
 }
 
-// freeSlot 找一个未占用的槽位。槽位同时决定端口与网段。
+// freeSlot 分配逻辑槽位，实际网段由 assignNetworkLocked 分配。
 func (m *Manager) freeSlot() (int, error) {
 	for i := 1; i <= m.maxSlots; i++ {
 		if _, used := m.tunnels[i]; !used && m.probes[i] == nil {
@@ -134,6 +134,7 @@ func (m *Manager) StartSelected(node Node, policy SelectionPolicy) (*Tunnel, err
 		Cred:   cred,
 		Policy: policy,
 	}
+	m.assignNetworkLocked(t)
 	m.tunnels[slot] = t
 	m.mu.Unlock()
 
@@ -373,6 +374,9 @@ func (m *Manager) tryNode(t *Tunnel) error {
 	if t.cancelled.Load() {
 		return fmt.Errorf("出口已停止")
 	}
+	if t.staged {
+		return nil
+	}
 	if t.listener == nil {
 		if err := t.serve(); err != nil {
 			return err
@@ -382,7 +386,7 @@ func (m *Manager) tryNode(t *Tunnel) error {
 	t.mu.Lock()
 	t.nextRiskCheck = time.Time{}
 	t.mu.Unlock()
-	t.egressReady.Store(true)
+	t.egressReady.Store(t.prevHostOf() == "" && !t.cancelled.Load())
 	t.healthGateClosed.Store(false)
 	m.quality.identify(t.Node.HostName, identity)
 	return nil
@@ -448,7 +452,7 @@ func (m *Manager) Swap(slot int) error {
 	if !t.opMu.TryLock() {
 		return fmt.Errorf("出口正在操作中")
 	}
-	if t.Status == "starting" || t.Status == "stopped" {
+	if t.pending != nil || t.Status == "starting" || t.Status == "stopped" {
 		t.opMu.Unlock()
 		return fmt.Errorf("出口正在连接或已停止")
 	}
@@ -612,25 +616,28 @@ func (m *Manager) nodeInUse(host string, exceptSlot int) bool {
 			return true
 		}
 	}
+	for _, probe := range m.probes {
+		if probe.Node.HostName == host {
+			return true
+		}
+	}
 	return false
 }
 
 // rebind 在隧道换节点后，把原先指向旧节点的 3x-ui 入站改绑到新节点。
-// 面板不可用时静默跳过，健康检查本身不应因此失败。
 func (m *Manager) rebind(oldHost string, t *Tunnel) error {
 	x, err := openPanel()
 	if err != nil {
-		return nil
+		return err
 	}
 	return x.Rebind(oldHost, t, m.Tunnels())
 }
 
 // resync 在节点没换但重连过之后，把 3x-ui 的出站配置刷新一遍。
-// 面板不可用时静默跳过，健康检查本身不应因此失败。
 func (m *Manager) resync(t *Tunnel) error {
 	x, err := openPanel()
 	if err != nil {
-		return nil
+		return err
 	}
 	return x.ResyncOutbound(t, m.Tunnels())
 }

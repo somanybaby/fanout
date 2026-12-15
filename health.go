@@ -8,81 +8,123 @@ import (
 )
 
 const (
-	healthInterval       = 10 * time.Second
-	healthFailures       = 3 // HTTP 探测连续失败后预检接替节点，避免短时抖动拆掉原隧道
-	healthTimeout        = 6 * time.Second
-	healthRecoveryReason = "连续三次健康检查失败"
+	healthInterval       = 30 * time.Second
+	healthFailures       = 5
+	healthTimeout        = 10 * time.Second
+	healthRecoveryReason = "连续五次健康检查失败"
 )
 
-// WatchHealth 周期检查每条隧道是否还能出网，掉线的自动换节点重连。
-// VPN Gate 是志愿者节点，运行中掉线很常见。
-func (m *Manager) WatchHealth() {
-	fails := map[int]int{}
+type healthStreak struct {
+	count  int
+	since  time.Time
+	detail string
+}
 
+func (h *healthStreak) record(detail string, now time.Time) bool {
+	if detail == "" {
+		*h = healthStreak{}
+		return false
+	}
+	if h.count == 0 {
+		h.since = now
+	}
+	h.count++
+	h.detail = detail
+	return h.count >= healthFailures
+}
+
+func (h healthStreak) reason() string {
+	if h.detail == "" {
+		return healthRecoveryReason
+	}
+	return fmt.Sprintf("连续 %d 次健康检查失败，最近一次为%s", h.count, h.detail)
+}
+
+// A slow exit must not delay checks on other countries, or stack up workers.
+func (m *Manager) WatchHealth() {
 	for range time.Tick(healthInterval) {
 		for _, t := range m.Tunnels() {
-			if t.Status != "up" {
-				continue
+			if t.checking.CompareAndSwap(false, true) {
+				go func() {
+					defer t.checking.Store(false)
+					m.healthTick(t)
+				}()
 			}
-			if m.tunnelHealthy(t) {
-				fails[t.Slot] = 0
-				m.maybeCheckRisk(t)
-				m.maybeRotate(t)
-				continue
-			}
-
-			fails[t.Slot]++
-			if fails[t.Slot] < healthFailures {
-				log.Printf("隧道 %d (%s) 探测失败 %d 次", t.Slot, t.Node.HostName, fails[t.Slot])
-				continue
-			}
-
-			log.Printf("隧道 %d (%s) 持续探测失败，检查恢复方案", t.Slot, t.Node.HostName)
-			fails[t.Slot] = 0
-			m.reconnect(t, t.Node.HostName)
 		}
 	}
 }
 
-// tunnelHealthy 判断隧道是否还真的走在 VPN 上。
-//
-// 只看"能不能出网"是不够的：netns 通过 veth 走母机 NAT，
-// openvpn 死掉后照样能出网，只是出口变回了母机 IP。
-// 所以要比对出口 IP 是否仍是建立隧道时拿到的那个。
-func (m *Manager) tunnelHealthy(t *Tunnel) bool {
+func (m *Manager) healthTick(t *Tunnel) {
+	if !t.opMu.TryLock() {
+		return
+	}
+	if t.Status != "up" || t.cancelled.Load() || t.selectionPolicy().ProbeOnly {
+		t.opMu.Unlock()
+		return
+	}
+	if t.pending != nil {
+		m.retryBinding(t)
+		t.opMu.Unlock()
+		return
+	}
+	if !t.egressReady.Load() && !t.healthGateClosed.Load() {
+		// Policy/administrative pauses are not network failures.
+		t.health = healthStreak{}
+		t.opMu.Unlock()
+		m.maybeCheckRisk(t)
+		return
+	}
+	detail := m.healthDetail(t)
+	if detail == "" && t.awaitingHealth != nil {
+		m.finishBinding(t, t.awaitingHealth)
+	}
+	due := t.health.record(detail, time.Now())
+	if detail != "" {
+		log.Printf("出口 %d 健康检查失败 %d 次，%s", t.Slot, t.health.count, detail)
+		if due {
+			m.reconnectLocked(t, t.Node.HostName)
+			return
+		}
+		t.opMu.Unlock()
+		return
+	}
+	t.opMu.Unlock()
+	m.maybeCheckRisk(t)
+	m.maybeRotate(t)
+}
+
+func (m *Manager) healthDetail(t *Tunnel) string {
 	probe := t
 	if !t.egressReady.Load() {
-		if !t.healthGateClosed.Load() {
-			return false // Binding, admission and explicit risk pauses stay closed.
-		}
-		// The public gate may have closed after an IP change. Probe privately so
-		// the original verified IP can recover without reopening a different IP.
 		private, closeProbe, err := t.privateProbe()
 		if err != nil {
-			return false
+			return "本地私有探测连接创建失败"
 		}
 		defer closeProbe()
 		probe = private
 	}
 	socks, got := probeSOCKSExit(probe)
-	web := ProbeResult{Detail: "SOCKS 出口验证未通过"}
+	web := ProbeResult{Detail: "未执行 HTTPS 检测"}
 	if socks.OK && got == t.ExitIP {
 		web = probeWeb(probe)
-	} else {
-		socks.OK = false
-		socks.Detail = "出口失效或发生变化"
 	}
-	healthy := socks.OK && web.OK
-	if m.selection != nil && m.selection.blocked(got) {
-		healthy = false
-		socks.OK = false
-		socks.Detail = "当前出口 IP 已排除"
-	}
-	if !healthy && ((got != "" && got != t.ExitIP) || (m.selection != nil && m.selection.blocked(got))) {
+	return m.recordHealth(t, socks, got, web)
+}
+
+func (m *Manager) recordHealth(t *Tunnel, socks ProbeResult, got string, web ProbeResult) string {
+	blocked := m.selection != nil && m.selection.blocked(got)
+	if blocked || (got != "" && (got != t.ExitIP || !socks.OK)) {
 		t.egressReady.Store(false)
 		t.healthGateClosed.Store(true)
+		if blocked {
+			socks.Detail = "当前出口 IP 已排除"
+		} else if socks.OK {
+			socks.Detail = "实际出口 IP 发生变化"
+		}
+		socks.OK = false
 	}
-	if healthy && t.healthGateClosed.Load() && m.tunnelActive(t) && !(t.selectionPolicy().Mode == "strict" && t.riskMustRotate.Load()) {
+	healthy := socks.OK && got != "" && got == t.ExitIP && web.OK
+	if healthy && t.healthGateClosed.Load() && t.pending == nil && m.tunnelActive(t) && !(t.selectionPolicy().Mode == "strict" && t.riskMustRotate.Load()) {
 		t.egressReady.Store(true)
 		t.healthGateClosed.Store(false)
 	}
@@ -90,7 +132,16 @@ func (m *Manager) tunnelHealthy(t *Tunnel) bool {
 	t.mu.Lock()
 	t.LastDiagnostics = TunnelDiagnostics{CheckedAt: time.Now(), SOCKS: socks, HTTPS: web, Identity: t.Identity, Scope: "server_local"}
 	t.mu.Unlock()
-	return healthy
+	if healthy {
+		return ""
+	}
+	if !socks.OK && socks.Detail != "" {
+		return socks.Detail
+	}
+	if web.Detail != "" {
+		return web.Detail
+	}
+	return "出口核验失败"
 }
 
 // reconnect 就地把一条隧道换到别的节点上，保持槽位与端口不变，
@@ -103,7 +154,11 @@ func (m *Manager) reconnect(t *Tunnel, oldHost string) {
 	if !t.opMu.TryLock() {
 		return
 	}
-	if t.Status != "up" {
+	m.reconnectLocked(t, oldHost)
+}
+
+func (m *Manager) reconnectLocked(t *Tunnel, oldHost string) {
+	if t.pending != nil || t.Status != "up" {
 		t.opMu.Unlock()
 		return
 	}
@@ -127,10 +182,10 @@ func (m *Manager) reconnect(t *Tunnel, oldHost string) {
 			t.opMu.Unlock()
 			return
 		}
-		m.prepareSwitch(t, node, p, healthRecoveryReason)
+		m.prepareSwitch(t, node, p, t.health.reason())
 		return
 	}
-	m.launchReconnect(t, oldHost, t.ExitIP, healthRecoveryReason)
+	m.launchReconnect(t, oldHost, t.ExitIP, t.health.reason())
 }
 
 // Caller holds opMu. Ownership is transferred to the recovery goroutine.
@@ -171,29 +226,7 @@ func (m *Manager) launchReconnect(t *Tunnel, oldHost, oldIP, reason string) {
 		if t.Status != "up" {
 			return
 		}
-		// 出站 tag 跟着节点名走，换了节点就要把原来指向它的入站重新绑过去，
-		// 否则面板里的路由会指向一个已经不存在的出站。
-		if t.Node.HostName != oldHost {
-			if err := m.rebind(oldHost, t); err != nil {
-				t.egressReady.Store(false)
-				m.selection.addEvent(SelectionEvent{Slot: t.Slot, Kind: "binding_failed", Reason: "面板绑定同步失败，客户端出口保持阻断", Country: t.selectionPolicy().Country})
-				log.Printf("重连后同步 3x-ui 绑定失败: %v", err)
-				return
-			}
-		} else if err := m.resync(t); err != nil {
-			// 节点名没变也要重写一次出站：出口 IP 可能变了，
-			// 而且上一轮换节点时留下的绑定需要重新指回来。
-			t.egressReady.Store(false)
-			log.Printf("重连后重写 3x-ui 出站失败: %v", err)
-			return
-		}
-		m.selection.addEvent(SelectionEvent{Slot: t.Slot, Kind: "switched", Reason: reason, Country: t.selectionPolicy().Country, OldIP: oldIP, NewIP: t.ExitIP})
-		// 入站已经跟过来了，标记可以清了
-		t.setPrevHost("")
-		if err := m.saveState(); err != nil {
-			log.Printf("保存状态失败: %v", err)
-		}
-		m.notifyIPChange(t, oldIP, reason)
+		m.beginBinding(t, oldHost, oldIP, reason, oldHost == t.Node.HostName)
 	}()
 }
 
@@ -209,7 +242,7 @@ func (m *Manager) maybeRotate(t *Tunnel) {
 	highRisk := riskFilterEnabled() && (t.riskMustRotate.Load() || runningRiskHigh(t.Risk))
 	t.mu.Unlock()
 	scheduled := p.RotateMinutes > 0 && time.Since(t.Since) >= time.Duration(p.RotateMinutes)*time.Minute
-	if t.Status != "up" || (!highRisk && !scheduled) || time.Since(t.lastRotationAttempt) < time.Minute {
+	if t.pending != nil || t.Status != "up" || (!highRisk && !scheduled) || time.Since(t.lastRotationAttempt) < time.Minute {
 		t.opMu.Unlock()
 		return
 	}
@@ -266,7 +299,11 @@ func (m *Manager) checkRunningRisk(t *Tunnel) {
 	t.nextRiskCheck = r.CheckedAt.Add(time.Hour)
 	t.mu.Unlock()
 	high := runningRiskHigh(r)
-	t.riskMustRotate.Store(high)
+	wasHigh := t.riskMustRotate.Swap(high)
+	if !high && wasHigh && p.Mode == "strict" && !t.egressReady.Load() && t.pending == nil {
+		// Only a fresh identity/HTTPS check can reopen the paused strict exit.
+		t.healthGateClosed.Store(true)
+	}
 	reason := fmt.Sprintf("每小时风险复查：%.2f；未高于 20，继续使用", *r.Score)
 	if high {
 		reason = fmt.Sprintf("每小时风险复查：%.2f，高于 20，等待同地区/同国且不高于 20 的接替 IP", *r.Score)

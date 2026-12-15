@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -152,27 +154,43 @@ func getProbe(client *http.Client, address string, want int) (ProbeResult, []byt
 	start := time.Now()
 	r, err := client.Get(address)
 	if err != nil {
-		return ProbeResult{Detail: "连接失败或超时", LatencyMS: time.Since(start).Milliseconds()}, nil
+		detail := "连接失败"
+		if errors.Is(err, context.DeadlineExceeded) {
+			detail = "超时"
+		}
+		return ProbeResult{Detail: detail, LatencyMS: time.Since(start).Milliseconds()}, nil
 	}
 	defer r.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	return ProbeResult{OK: err == nil && r.StatusCode == want, Detail: fmt.Sprintf("HTTP %d", r.StatusCode), LatencyMS: time.Since(start).Milliseconds()}, body
+	if err != nil {
+		return ProbeResult{Detail: "响应读取失败", LatencyMS: time.Since(start).Milliseconds()}, nil
+	}
+	return ProbeResult{OK: r.StatusCode == want, Detail: fmt.Sprintf("HTTP %d", r.StatusCode), LatencyMS: time.Since(start).Milliseconds()}, body
 }
 
 func probeSOCKSExit(t *Tunnel) (ProbeResult, string) {
-	client := proxyHTTPClient(t.Port, t.credential(), healthTimeout)
-	for _, address := range []string{"https://api.ipify.org", "https://checkip.amazonaws.com"} {
-		p, body := getProbe(client, address, 200)
+	return queryExit(proxyHTTPClient(t.Port, t.credential(), healthTimeout), hostPublicIP())
+}
+
+func queryExit(client *http.Client, hostIP string) (ProbeResult, string) {
+	start := time.Now()
+	var failures []string
+	for _, target := range []struct{ name, address string }{{"ipify", "https://api.ipify.org"}, {"AWS", "https://checkip.amazonaws.com"}} {
+		p, body := getProbe(client, target.address, 200)
 		ip := net.ParseIP(stringTrim(body))
 		if p.OK && ip != nil && ip.To4() != nil {
-			if ip.String() == hostPublicIP() {
-				return ProbeResult{Detail: "出口退回母机，已拒绝", LatencyMS: p.LatencyMS}, ""
+			if ip.String() == hostIP {
+				return ProbeResult{Detail: "出口退回母机，已拒绝", LatencyMS: p.LatencyMS}, ip.String()
 			}
 			p.Detail = "SOCKS 认证和 HTTPS 出口查询成功"
 			return p, ip.String()
 		}
+		if p.OK {
+			p.Detail = "响应非 IPv4"
+		}
+		failures = append(failures, target.name+" "+p.Detail)
 	}
-	return ProbeResult{Detail: "SOCKS 出口查询失败"}, ""
+	return ProbeResult{Detail: "SOCKS 出口查询失败（" + strings.Join(failures, "、") + "）", LatencyMS: time.Since(start).Milliseconds()}, ""
 }
 
 func stringTrim(b []byte) string { return string(bytesTrim(b)) }
@@ -187,14 +205,20 @@ func bytesTrim(b []byte) []byte {
 }
 
 func probeWeb(t *Tunnel) ProbeResult {
-	client := proxyHTTPClient(t.Port, t.credential(), healthTimeout)
-	for _, address := range []string{"https://www.google.com/generate_204", "https://www.gstatic.com/generate_204"} {
-		p, _ := getProbe(client, address, 204)
+	return checkWeb(proxyHTTPClient(t.Port, t.credential(), healthTimeout))
+}
+
+func checkWeb(client *http.Client) ProbeResult {
+	start := time.Now()
+	var failures []string
+	for _, target := range []struct{ name, address string }{{"Google", "https://www.google.com/generate_204"}, {"Cloudflare", "https://cp.cloudflare.com/generate_204"}, {"Gstatic", "https://www.gstatic.com/generate_204"}} {
+		p, _ := getProbe(client, target.address, 204)
 		if p.OK {
 			return p
 		}
+		failures = append(failures, target.name+" "+p.Detail)
 	}
-	return ProbeResult{Detail: "两个 HTTPS 测试地址均不可用"}
+	return ProbeResult{Detail: "HTTPS 检测失败（" + strings.Join(failures, "、") + "）", LatencyMS: time.Since(start).Milliseconds()}
 }
 
 func lookupExitIdentity(t *Tunnel, ip string) (ExitIdentity, error) {

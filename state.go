@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 )
@@ -43,17 +42,19 @@ func (m *Manager) saveState() error {
 	for _, t := range m.Tunnels() {
 		// 只跳过用户主动停掉的。starting/failed 的隧道也要存：
 		// 它们正在重连或等着重试，漏存会让重启后凭空少几个出口。
-		if t.Status == "stopped" || t.selectionPolicy().ProbeOnly {
+		t.mu.Lock()
+		if t.Status == "stopped" || t.Policy.ProbeOnly {
+			t.mu.Unlock()
 			continue
 		}
-		policy := t.selectionPolicy()
+		policy := t.Policy
 		var preferred *Node
 		if policy.Mode == "strict" || policy.Mode == "preferred" {
 			n := policy.Preferred
 			preferred = &n
 		}
 		st.Tunnels = append(st.Tunnels, persistedTunnel{
-			LastExitIP: t.savedExitIP(),
+			LastExitIP: t.lastVerifiedIP,
 			Policy:     policy, PreferredNode: preferred, PreferredConfig: policy.Preferred.Config,
 			Slot:        t.Slot,
 			Port:        t.Port,
@@ -63,8 +64,9 @@ func (m *Manager) saveState() error {
 			Config:      t.Node.Config,
 			SocksUser:   t.Cred.User,
 			SocksPass:   t.Cred.Pass,
-			PrevHost:    t.prevHostOf(),
+			PrevHost:    t.prevHost,
 		})
+		t.mu.Unlock()
 	}
 
 	return atomicPrivateJSON(statePath(m.workDir), st)
@@ -73,6 +75,20 @@ func (m *Manager) saveState() error {
 // restoreState 读回上次的隧道并逐条拉起。
 // 节点配置一并存了盘，所以即使 VPN Gate 列表里该节点已消失也能重建。
 func (m *Manager) restoreState() (int, error) {
+	n, err := m.loadState()
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		for _, t := range m.Tunnels() {
+			go m.restoreTunnel(t)
+		}
+	}
+	return n, nil
+}
+
+// Register every saved slot before any worker can persist a partial restore.
+func (m *Manager) loadState() (int, error) {
 	blob, err := os.ReadFile(statePath(m.workDir))
 	if os.IsNotExist(err) {
 		return 0, nil
@@ -147,7 +163,6 @@ func (m *Manager) restoreState() (int, error) {
 		m.mu.Lock()
 		m.tunnels[p.Slot] = t
 		m.mu.Unlock()
-		go m.restoreTunnel(t)
 	}
 	return len(st.Tunnels), nil
 }
@@ -169,17 +184,5 @@ func (m *Manager) restoreTunnel(t *Tunnel) {
 	if t.Status != "up" {
 		return
 	}
-	// 上次换节点改完隧道就中断了，入站还指着旧节点。不接回来的话它会一直
-	// 显示成"未绑定出口"，流量悄悄走直连——用户看不出哪里不对。
-	if err := m.rebind(prev, t); err != nil {
-		log.Printf("恢复时把入站接回出口 %d 失败: %v", t.Slot, err)
-		return
-	}
-	log.Printf("出口 %d 上次换节点没收尾，已把原来绑着 %s 的入站接到 %s",
-		t.Slot, prev, t.Node.HostName)
-	t.setPrevHost("")
-	if err := m.saveState(); err != nil {
-		log.Printf("保存状态失败: %v", err)
-	}
-	m.notifyIPChange(t, oldIP, "程序恢复时实际出口 IP 变更")
+	m.beginBinding(t, prev, oldIP, "程序恢复时实际出口 IP 变更", false)
 }

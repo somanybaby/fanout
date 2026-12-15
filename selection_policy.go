@@ -229,7 +229,7 @@ func (m *Manager) Select(slot int, host, mode, ip string) error {
 	if !t.opMu.TryLock() {
 		return fmt.Errorf("出口正在操作中，请稍后重试")
 	}
-	if t.Status == "starting" || t.Status == "stopped" {
+	if t.pending != nil || t.Status == "starting" || t.Status == "stopped" {
 		t.opMu.Unlock()
 		return fmt.Errorf("出口正在连接或已停止")
 	}
